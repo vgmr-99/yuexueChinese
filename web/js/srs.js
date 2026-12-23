@@ -93,6 +93,22 @@
     return c;
   }
 
+  /** 预览某评分下的下次间隔天数（不落盘，供四档自评按钮标注） */
+  function preview(word, quality) {
+    var c = loadAll()[word] || initCard();
+    var interval;
+    if (quality < 3) {
+      interval = 1;
+    } else if (c.reps + 1 === 1) {
+      interval = 1;
+    } else if (c.reps + 1 === 2) {
+      interval = 6;
+    } else {
+      interval = Math.round(c.interval * c.ease);
+    }
+    return Math.min(Math.max(interval, 1), MAX_INTERVAL);
+  }
+
   /** 取某词的卡片（没有则返回 null） */
   function getCard(word) {
     return loadAll()[word] || null;
@@ -162,6 +178,7 @@
 
   global.SRS = {
     review: review,
+    preview: preview,
     getCard: getCard,
     dueCards: dueCards,
     stats: stats,

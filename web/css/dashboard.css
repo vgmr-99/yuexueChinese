@@ -1,0 +1,241 @@
+/* ============================================================================
+   dashboard.css — 方向 B「成就可视化」皮肤（UI 改版）
+   ----------------------------------------------------------------------------
+   加载顺序：style.css → refined.css → dashboard.css（最后加载，覆盖视觉层）
+   原则：只改视觉，不改任何 JS 逻辑 / i18n 键 / DOM 结构依赖。
+   数据全部来自现有 goal-widget（进度环、连续天数、7 日打卡）与 settings 统计，
+   本文件不注入任何写死的数字。
+   ============================================================================ */
+
+:root {
+  --dash-accent: var(--accent);
+  --dash-accent-soft: var(--accent-soft);
+  --dash-ring-size: 76px;
+}
+
+/* ---------------------------------------------------------------- 首页外壳 */
+/* 去掉 welcome-card 的大留白和边框，让首页变成一整块仪表工作台 */
+#home .welcome-card {
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+}
+
+/* 顶部问候压成一行小标题，不再独占首屏 */
+#home .welcome-eyebrow {
+  margin: 4px 0 2px;
+}
+#home .welcome-card h2 {
+  font-size: var(--fs-xl);
+  margin-bottom: 4px;
+}
+#home .welcome-text {
+  font-size: var(--fs-md);
+  margin-bottom: 10px;
+}
+/* 提示条收进仪表下方，作为一行小字 */
+#home .gift-note {
+  background: transparent !important;
+  border: 0 !important;
+  border-left: 3px solid var(--accent) !important;
+  border-radius: 0 !important;
+  padding: 4px 0 4px 10px !important;
+  font-size: var(--fs-sm);
+  margin-top: 14px;
+}
+
+/* ---------------------------------------------------------------- 仪表头 */
+/* goal-widget = 首页核心仪表：放大进度环、突出连续天数与统计 */
+#home #goal-widget.goal-widget {
+  position: relative;
+  padding: 18px 18px 16px;
+  margin: 14px 0 18px;
+  border-radius: var(--radius-lg);
+  background:
+    radial-gradient(circle at 100% 0%, var(--dash-accent-soft) 0%, transparent 55%),
+    var(--surface) !important;
+  border: 1px solid var(--line) !important;
+  box-shadow: 0 2px 14px rgba(28, 25, 23, .05);
+  overflow: hidden;
+}
+
+/* 顶部「已学 / 总词数」横排数据条 */
+#home .goal-overview {
+  display: flex;
+  gap: 18px;
+  padding-bottom: 12px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--line) !important;
+  font-size: var(--fs-md);
+  font-variant-numeric: tabular-nums;
+}
+#home .goal-overview b {
+  font-size: var(--fs-lg);
+  font-weight: 800;
+}
+
+/* 标题 + 进度环：环在右，标题在左，成为首屏视觉锚点 */
+#home .goal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+#home .goal-title {
+  font-size: var(--fs-lg);
+  line-height: 1.35;
+  letter-spacing: -.2px;
+}
+#home .goal-ring {
+  width: var(--dash-ring-size);
+  height: var(--dash-ring-size);
+  flex: 0 0 var(--dash-ring-size);
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: conic-gradient(var(--accent) calc(var(--pct) * 1%), var(--line) 0) !important;
+  position: relative;
+}
+#home .goal-ring::before {
+  content: "";
+  position: absolute;
+  inset: 8px;
+  border-radius: 50%;
+  background: var(--surface) !important;
+}
+#home .goal-ring span {
+  position: relative;
+  z-index: 1;
+  font-size: var(--fs-xl);
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 四项进度条：两列网格，一眼扫完 */
+#home .goal-items {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px 16px;
+  margin-top: 16px;
+}
+#home .goal-items > div {
+  font-size: var(--fs-sm);
+  line-height: 1.4;
+}
+#home .goal-bar {
+  display: block;
+  height: 5px;
+  margin-top: 6px;
+}
+
+/* 底部：连续天数 + 7 日打卡点，做成一条「streak 带」 */
+#home .goal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line) !important;
+}
+#home .goal-foot .streak {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+#home .goal-foot .streak b {
+  font-size: var(--fs-lg);
+}
+#home .goal-days {
+  display: inline-flex;
+  gap: 5px;
+}
+#home .day-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+/* ---------------------------------------------------------------- 功能六宫格 */
+/* 六宫格：等宽三列，图标在上、文字在下，热区 ≥44px */
+#home .feature-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 9px;
+  margin: 0 0 16px;
+}
+#home .feature-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  min-height: 84px;
+  padding: 12px 6px 10px;
+  gap: 3px;
+  border-radius: var(--radius-md);
+  background: var(--surface) !important;
+  border: 1px solid var(--line) !important;
+  box-shadow: 0 1px 3px rgba(28, 25, 23, .04);
+}
+#home .feature-item:active {
+  transform: scale(.97);
+}
+#home .feature-icon {
+  width: 20px;
+  height: 20px;
+  padding: 7px;
+  margin: 0 0 2px;
+  border-radius: var(--radius-sm);
+}
+#home .feature-item strong {
+  font-size: var(--fs-sm);
+  font-weight: 800;
+  line-height: 1.2;
+}
+#home .feature-item p {
+  font-size: var(--fs-xs);
+  color: var(--ink-2);
+  line-height: 1.25;
+  margin: 0;
+}
+/* 入口卡右上的箭头在六宫格里不需要，去掉 */
+#home .feature-go {
+  display: none;
+}
+
+/* ---------------------------------------------------------------- 主按钮 */
+#home .home-actions {
+  display: grid;
+  grid-template-columns: 1.4fr 1fr;
+  gap: 10px;
+}
+#home .home-actions .btn {
+  min-height: 50px;
+  border-radius: var(--radius-md);
+  font-weight: 800;
+}
+
+/* ---------------------------------------------------------------- 窄屏收窄 */
+@media (max-width: 360px) {
+  #home .goal-items {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+  #home .feature-grid {
+    gap: 7px;
+  }
+  #home .feature-item {
+    min-height: 78px;
+    padding: 10px 4px 8px;
+  }
+}
+
+/* ---------------------------------------------------------------- 深色模式 */
+/* refined.css 已把 --surface / --line / --accent / --accent-soft 切到深色，
+   本文件全部用这些 token，无需额外深色规则。 */

@@ -427,3 +427,65 @@
     clearAllWrong: clearAllWrong,
   };
 })(window);
+
+/* ============================================================================
+   进度防丢（优化4）：持久化存储申请 + 导出备份提醒（只弹一次）
+   纯前端进度只在 localStorage：清浏览器数据 / iOS 长期不用回收 / 换手机都会丢。
+   ============================================================================ */
+(function (global) {
+  'use strict';
+  // 申请持久化存储，降低被浏览器自动回收的概率（不支持/被拒都静默）
+  if (navigator.storage && navigator.storage.persist) {
+    navigator.storage.persist().catch(function () {});
+  }
+  var REMINDED_KEY = 'vietchinese.backupReminded';
+  function learnedCount() {
+    try {
+      var p = JSON.parse(localStorage.getItem('vietchinese.progress.v1') || '{}');
+      return Object.keys(p.learned || {}).length;
+    } catch (e) { return 0; }
+  }
+  function activeDays() {
+    var n = 0;
+    for (var i = 0; i < localStorage.length; i++) {
+      if (localStorage.key(i).indexOf('vietchinese.daily.') === 0) n++;
+    }
+    return n;
+  }
+  function maybeRemind() {
+    try {
+      if (localStorage.getItem(REMINDED_KEY)) return;
+      if (learnedCount() < 50 && activeDays() < 3) return;
+      localStorage.setItem(REMINDED_KEY, '1');   // 只弹一次，先落标记
+    } catch (e) { return; }
+    var bar = document.createElement('div');
+    bar.setAttribute('role', 'alert');
+    bar.style.cssText = 'position:fixed;left:12px;right:12px;bottom:calc(76px + env(safe-area-inset-bottom));' +
+      'z-index:9999;background:#b44334;color:#fff;border-radius:14px;padding:14px 16px;' +
+      'box-shadow:0 8px 28px rgba(0,0,0,.28);font-size:14px;line-height:1.55';
+    bar.innerHTML =
+      '<div><strong>Đừng để mất tiến độ học!</strong> Dữ liệu chỉ lưu trên trình duyệt này. ' +
+      'Hãy xuất bản sao lưu để đổi máy/khôi phục khi cần.<br>' +
+      '<strong>别让学习进度丢了！</strong>进度只存在这个浏览器里，建议导出备份，换手机或清数据后可恢复。</div>' +
+      '<div style="margin-top:10px;display:flex;gap:10px">' +
+      '<button type="button" data-act="export" style="flex:1;background:#fff;color:#b44334;border:0;' +
+      'border-radius:10px;padding:10px;font-weight:700;cursor:pointer">Xuất sao lưu · 导出备份</button>' +
+      '<button type="button" data-act="close" style="background:transparent;color:#fff;' +
+      'border:1px solid rgba(255,255,255,.6);border-radius:10px;padding:10px 16px;cursor:pointer">Để sau · 稍后</button></div>';
+    document.body.appendChild(bar);
+    bar.querySelector('[data-act="close"]').addEventListener('click', function () { bar.remove(); });
+    bar.querySelector('[data-act="export"]').addEventListener('click', function () {
+      bar.remove();
+      if (global.showSection) global.showSection('settings');
+      setTimeout(function () {
+        var be = document.getElementById('btn-export');
+        if (be) { be.scrollIntoView({ behavior: 'smooth', block: 'center' }); be.click(); }
+      }, 350);
+    });
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', function () { setTimeout(maybeRemind, 1200); });
+  } else {
+    setTimeout(maybeRemind, 1200);
+  }
+})(window);

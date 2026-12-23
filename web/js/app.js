@@ -8,7 +8,62 @@
  *   4. 发音优先用**预生成音频**（Edge TTS，最准），无音频时回退系统 TTS
  *   5. 保留 v1 的汉越音与笔顺能力
  */
+/* ============================================================================
+   SVG closest polyfill — 老内核手机浏览器（X5/UC 等）里 SVGElement 不带
+   Element.closest，点按钮里的图标会让事件委托静默失败（「点了没反应」）。
+   一处补丁覆盖全站所有 closest 调用。
+   ============================================================================ */
+
+/* ============================================================================
+   showToast — 全局轻提示（此前 3 处调用但从未实现，导致提示全部静默丢失）
+   ============================================================================ */
+(function (global) {
+  'use strict';
+  var el = null;
+  var timer = null;
+  global.showToast = function (msg) {
+    if (!msg) return;
+    if (!el) {
+      el = document.createElement('div');
+      el.className = 'app-toast';
+      el.setAttribute('role', 'status');
+      el.setAttribute('aria-live', 'polite');
+      document.body.appendChild(el);
+    }
+    el.textContent = msg;
+    el.classList.remove('show');
+    // 强制回流以重启动画
+    void el.offsetWidth;
+    el.classList.add('show');
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(function () { el.classList.remove('show'); }, 2200);
+  };
+})(window);
+
+
 (function () {
+  function matchesSelector(el, sel) {
+    var f = el.matches || el.msMatchesSelector || el.webkitMatchesSelector;
+    return f ? f.call(el, sel) : false;
+  }
+  function closestPolyfill(sel) {
+    var el = this;
+    while (el && el.nodeType === 1) {
+      if (matchesSelector(el, sel)) return el;
+      el = el.parentElement || el.parentNode;
+    }
+    return null;
+  }
+  if (typeof Element === 'function' && !Element.prototype.closest) {
+    Element.prototype.closest = closestPolyfill;
+  }
+  // 老内核：SVGElement 可能独立于 Element 原型
+  if (typeof SVGElement === 'function' && !SVGElement.prototype.closest) {
+    SVGElement.prototype.closest = closestPolyfill;
+  }
+})();
+
+(function (global) {
   'use strict';
 
   var DATA = window.APP_DATA || { levels: {}, courses: [], charIndex: {} };
@@ -120,6 +175,8 @@
 
   // ------------------------------------------------------------ 音频
   var audioEl = null;
+  // 音频缓存池：同一 src 复用已缓冲的 Audio，避免每次点击都重新请求
+  var audioCache = {};
 
   /** 音频缺失只提示一次，避免连续点击反复弹 */
   var audioMissingNotified = false;
@@ -157,14 +214,26 @@
     var key = opts.audioKey || ('w_' + text);
     var src = opts.src || ('audio/words/' + key + '.mp3');
     try {
-      if (!audioEl) audioEl = new Audio();
-      audioEl.src = src;
-      audioEl.onerror = function () {
-        audioEl.onerror = null;
-        notifyAudioMissing();
-        ttsFallback(text);
-      };
-      var p = audioEl.play();
+      // 复用缓存的 Audio（已缓冲 → 秒播）；首次则 preload=auto 提前缓冲
+      var a = audioCache[src];
+      if (!a) {
+        a = new Audio();
+        a.preload = 'auto';
+        a.src = src;
+        a.dataset.failed = '';
+        a.onerror = function () {
+          a.dataset.failed = '1';
+          notifyAudioMissing();
+          ttsFallback(text);
+        };
+        audioCache[src] = a;
+      }
+      // 该 src 曾 404：直接走 TTS，不再重复请求
+      if (a.dataset.failed === '1') { ttsFallback(text); return; }
+      // 停掉上一次播放（避免连点叠加），再从头播
+      try { a.pause(); a.currentTime = 0; } catch (e) {}
+      audioEl = a;
+      var p = a.play();
       if (p && p.catch) p.catch(function () {
         notifyAudioMissing();
         ttsFallback(text);
@@ -236,7 +305,55 @@
     if (inApp) document.documentElement.classList.add('in-app');
   }
 
-  function goto(name) {
+  // 供账号按钮跳转个人中心等模块使用
+  window.showSection = function (name) { goto(name); };
+
+  // D·action sheet 关闭
+  document.addEventListener('click', function (e) {
+    var sheet = document.getElementById('action-sheet');
+    if (!sheet || !sheet.classList.contains('open')) return;
+    if (e.target.closest && e.target.closest('[data-close-sheet]')) {
+      sheet.classList.remove('open');
+      sheet.setAttribute('aria-hidden', 'true');
+    }
+  });
+
+  // E·首页问候：按时段 + 今日待复习数
+  function renderGreeting() {
+    var el = document.getElementById('home-greeting');
+    if (!el) return;
+    var h = new Date().getHours();
+    var word = h < 11 ? 'greetMorning' : (h < 18 ? 'greetAfternoon' : 'greetEvening');
+    var text = T(word, 'Xin chào');
+    var due = 0;
+    try { if (window.Settings) due = window.Settings.collectStats().due || 0; } catch (err) {}
+    var suffix = due > 0 ? ' · ' + due + ' ' + T('greetDueUnit', 'từ cần ôn · 个词待复习') : '';
+    el.textContent = text + suffix;
+  }
+  window.__renderGreeting = renderGreeting;
+
+  /* A3/C2 切页：方向化滑入 + 分区滚动位置保存/恢复 + View Transitions */
+  var SECTION_ORDER = ['home', 'learn', 'review', 'quiz', 'grammar', 'sentence',
+    'dialogues', 'culture', 'dictation', 'hanzi', 'pinyin', 'settings'];
+  var sectionScroll = {};
+  var currentSection = 'home';
+
+  function goto(name, afterApply) {
+    var from = currentSection;
+    sectionScroll[from] = window.scrollY || 0;
+    var dir = SECTION_ORDER.indexOf(name) >= SECTION_ORDER.indexOf(from)
+      ? 'from-right' : 'from-left';
+    var reduced = window.matchMedia &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (name !== from && document.startViewTransition && !reduced) {
+      document.startViewTransition(function () { gotoApply(name, dir, afterApply); });
+    } else {
+      gotoApply(name, dir, afterApply);
+    }
+  }
+
+  function gotoApply(name, dir, afterApply) {
+    currentSection = name;
     closeMorePanel();
     // 离开测验分区时取消「自动进入下一题」的定时器，
     // 否则切走后它仍会把听写推进到下一题
@@ -244,19 +361,35 @@
     document.querySelectorAll('.nav-btn').forEach(function (b) {
       b.classList.toggle('active', b.dataset.section === name);
     });
-    // 目标分区在「更多」抽屉里时（复习/笔顺/拼音/听写/设置），
+    // 目标分区在「更多」抽屉里时（知识/笔顺/拼音/听写/设置），
     // 底栏没有对应按钮，此时应高亮「更多」，
     // 否则用户点了首页入口卡跳过去，底栏却没有任何高亮，不知道自己在哪一层。
-    var MAIN_SECTIONS = ['home', 'learn', 'sentence', 'quiz'];
+    var MAIN_SECTIONS = ['home', 'learn', 'review', 'quiz'];
     var moreBtn = document.getElementById('nav-more-btn');
     if (moreBtn) {
       moreBtn.classList.toggle('active', MAIN_SECTIONS.indexOf(name) === -1);
     }
     document.querySelectorAll('.section').forEach(function (s) {
-      s.classList.toggle('active', s.id === name);
+      var on = s.id === name;
+      s.classList.toggle('active', on);
+      s.classList.remove('from-right', 'from-left');
+      if (on && dir) s.classList.add(dir);
     });
     if (name === 'settings' && window.Settings) { renderStats(); renderWrongList(); }
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    // 功能数据懒加载：进对应分区才渲染（首次进入触发数据注入）
+    // afterApply（如阅读/考试直达）自带渲染时跳过默认渲染，
+    // 否则默认 patterns 的异步 load 回调会把 exam-area 重新藏掉
+    if (name === 'grammar' && window.GrammarView && !afterApply) window.GrammarView.render();
+    if (name === 'dialogues' && window.DialoguesView) window.DialoguesView.render();
+    if (name === 'culture' && window.CultureView) window.CultureView.render();
+    window.scrollTo({ top: sectionScroll[name] || 0, behavior: 'instant' });
+    if (langDirty[name]) {
+      delete langDirty[name];
+      if (!afterApply) renderSection(name);
+    }
+    // 直达回调必须在分区激活后（VT 更新回调内）执行：
+    // 激活前调 openExam 会被 grammar render() 的 DATA/分区守卫吞掉，主区空白
+    if (afterApply) afterApply();
     // 筛选栏高度必须**延后**再量。
     // 这里原本紧接着调 syncFilterBarHeight()，而它内部要读 offsetHeight，
     // 等于在「面板下滑 300ms」与「平滑滚动」两个动画进行中强制同步布局，
@@ -265,6 +398,19 @@
     clearTimeout(gotoMeasureTimer);
     gotoMeasureTimer = setTimeout(syncFilterBarHeight, 340);
   }
+
+
+  /* B1 复习角标：SRS 到期数，0 时隐藏，99+ 封顶 */
+  function updateReviewBadge() {
+    var el = document.getElementById('nav-review-badge');
+    if (!el || !window.SRS) return;
+    var due = 0;
+    try { due = window.SRS.stats().due || 0; } catch (e) { due = 0; }
+    el.textContent = due > 99 ? '99+' : String(due);
+    el.hidden = due <= 0;
+    el.setAttribute('aria-label', due + ' ' + T('dueToday'));
+  }
+  window.__updateReviewBadge = updateReviewBadge;
 
   /* 「更多」抽屉：底部导航 5 主项之外的功能都收在这里 */
   function setMore(open) {
@@ -303,8 +449,20 @@
     });
     // 面板里的功能项：点击后切区并自动收起
     document.querySelectorAll('.nav-more-item').forEach(function (b) {
-      b.addEventListener('click', function () { goto(b.dataset.section); });
+      b.addEventListener('click', function () {
+        if (b.dataset.exam) {
+          var focus = b.dataset.exam;
+          goto('grammar', function () {
+            if (window.GrammarView && window.GrammarView.openExam) {
+              window.GrammarView.openExam(focus);
+            }
+          });
+        } else {
+          goto(b.dataset.section);
+        }
+      });
     });
+    updateReviewBadge();
     document.querySelectorAll('[data-goto]').forEach(function (b) {
       b.addEventListener('click', function () { goto(b.dataset.goto); });
     });
@@ -329,34 +487,62 @@
     try { fn(); } catch (e) { console.warn('[i18n] 重渲染失败', e); }
   }
 
-  function rerenderAll() {
+  /* 切语言按需重渲染：只画当前分区，其余标 dirty 进入时再画。
+     旧 rerenderAll 同步全量重渲染 12 分区（300 词卡+600 笔顺字+…）
+     长阻塞主线程，表现为点语言按钮整页卡死。 */
+  var langDirty = {};
+  function renderSection(name) {
     var q = function (sel) { return document.querySelector(sel); };
-
-    safe(function () { syncFilterBarHeight(); });
-    safe(function () { renderLevelTabs(); });
-    safe(function () { renderSentLevelTabs(); });
-    safe(function () { renderVocab(q('#search-input') ? q('#search-input').value : ''); });
-    safe(function () { renderHanzi(q('#hanzi-search') ? q('#hanzi-search').value : ''); });
-    safe(function () { renderSrsStats(); });
-    safe(function () { renderSrsCard(); });
-    safe(function () {
-      var tab = q('.pinyin-tab.active');
-      renderPinyin(tab ? tab.dataset.ptab : 'syllable');
-    });
-    safe(function () { renderSentCourses(); });
-    // 设置页
-    safe(function () { renderStats(); });
-    safe(function () { renderWrongList(); });
-    safe(function () { renderStrokeRecords(); });
-    safe(function () { renderGoalWidget(); });
-    safe(function () { renderResetButtons(); });
-    // 测验 / 听写
-    safe(function () { renderQuizQuestion(); });
-    safe(function () { renderDictation(); });
+    if (name === 'home') {
+      safe(function () { if (window.__renderGreeting) window.__renderGreeting(); });
+      safe(function () { renderGoalWidget(); });
+    } else if (name === 'learn') {
+      safe(function () { syncFilterBarHeight(); });
+      safe(function () { renderLevelTabs(); });
+      safe(function () { renderVocab(q('#search-input') ? q('#search-input').value : ''); });
+      safe(function () { if (window.WordList) window.WordList.renderManager(); });
+    } else if (name === 'review') {
+      safe(function () { renderSrsStats(); });
+      safe(function () { renderSrsCard(); });
+    } else if (name === 'quiz') {
+      safe(function () { renderQuizQuestion(); });
+    } else if (name === 'grammar') {
+      safe(function () { if (window.GrammarView) window.GrammarView.render(); });
+    } else if (name === 'sentence') {
+      safe(function () { renderSentLevelTabs(); });
+      safe(function () { renderSentCourses(); });
+    } else if (name === 'dialogues') {
+      safe(function () { if (window.DialoguesView) window.DialoguesView.render(); });
+    } else if (name === 'culture') {
+      safe(function () { if (window.CultureView) window.CultureView.render(); });
+    } else if (name === 'dictation') {
+      safe(function () { renderDictation(); });
+    } else if (name === 'hanzi') {
+      safe(function () { renderHanzi(q('#hanzi-search') ? q('#hanzi-search').value : ''); });
+    } else if (name === 'pinyin') {
+      safe(function () {
+        var tab = q('.pinyin-tab.active');
+        renderPinyin(tab ? tab.dataset.ptab : 'syllable');
+      });
+    } else if (name === 'settings') {
+      safe(function () { renderStats(); });
+      safe(function () { renderWrongList(); });
+      safe(function () { renderStrokeRecords(); });
+      safe(function () { renderGoalWidget(); });
+      safe(function () { renderResetButtons(); });
+    }
+  }
+  function rerenderAll() {
+    SECTION_ORDER.forEach(function (n) { langDirty[n] = true; });
+    delete langDirty[currentSection];
+    safe(function () { updateReviewBadge(); });
+    renderSection(currentSection);
   }
 
   window.__onLangChanged = function () {
-    rerenderAll();
+    if (window.requestAnimationFrame) {
+      requestAnimationFrame(function () { rerenderAll(); });
+    } else { setTimeout(rerenderAll, 0); }
     // 弹窗若正处于打开状态，其中的文案也要换 ——
     // 弹窗内容是动态生成的（没有 data-i18n），只能重新打开一次。
     //
@@ -368,8 +554,12 @@
       if (isModalOpen('vocab-modal') && vocabCardItem) openVocabCard(vocabCardItem);
     });
     safe(function () {
-      if (isModalOpen('stroke-modal') && strokeOpenArgs) openStroke(strokeOpenArgs.ch, strokeOpenArgs.item);
+      if (isModalOpen('stroke-modal') && strokeOpenArgs) openStroke(strokeOpenArgs.ch, strokeOpenArgs.item, true);
     });
+    // 切语言：停掉正在播放的音频（避免「切完语言还在播上一条」）
+    try {
+      if (audioEl) { audioEl.pause(); audioEl.currentTime = 0; }
+    } catch (e) { /* 忽略 */ }
     updateLangToggle();
   };
 
@@ -382,16 +572,15 @@
     return !!(m && m.classList.contains('open'));
   }
 
-  /** 语言切换按钮：显示「切到另一种语言」 */
+  /** 语言切换按钮：显示**当前**语言（中 / Vi），点一下切换到另一种 */
   function updateLangToggle() {
     var btn = document.getElementById('lang-toggle');
     var txt = document.getElementById('lang-toggle-txt');
     if (!btn || !txt) return;
     var cur = window.I18N ? window.I18N.lang : 'vi';
-    var other = cur === 'zh' ? 'vi' : 'zh';
-    txt.textContent = other === 'zh' ? '中文' : 'Tiếng Việt';
-    btn.setAttribute('title', other === 'zh' ? '切换到中文' : 'Chuyển sang tiếng Việt');
-    btn.setAttribute('aria-label', other === 'zh' ? '切换到中文' : 'Chuyển sang tiếng Việt');
+    txt.textContent = cur === 'zh' ? '中' : 'Vi';
+    btn.setAttribute('title', cur === 'zh' ? '切换到 Tiếng Việt' : 'Chuyển sang 中文');
+    btn.setAttribute('aria-label', cur === 'zh' ? '切换到 Tiếng Việt' : 'Chuyển sang 中文');
   }
 
   /** 绑定语言切换按钮（只有中/越两种，点一下就切） */
@@ -409,16 +598,38 @@
   function renderLevelTabs() {
     var box = document.getElementById('level-tabs');
     if (!box) return;
-    box.innerHTML = Object.keys(LEVELS).sort().map(function (lv) {
-      return '<button class="level-tab' + (lv === currentLevel ? ' active' : '') +
-        '" data-level="' + lv + '">' +
-        '<span class="lvl-name">HSK ' + lv + '</span>' +
-        '<span class="lvl-count">' + LEVELS[lv].length + '</span>' +
-        '</button>';
-    }).join('');
+    var counts = DATA.levelCounts || {};
+    box.innerHTML = Object.keys(counts).length
+      ? Object.keys(counts).sort().map(function (lv) {
+          return '<button class="level-tab' + (lv === currentLevel ? ' active' : '') +
+            '" data-level="' + lv + '">' +
+            '<span class="lvl-name">HSK ' + lv + '</span>' +
+            '<span class="lvl-count">' + counts[lv] + '</span>' +
+            '</button>';
+        }).join('')
+      : Object.keys(LEVELS).sort().map(function (lv) {
+          return '<button class="level-tab' + (lv === currentLevel ? ' active' : '') +
+            '" data-level="' + lv + '">' +
+            '<span class="lvl-name">HSK ' + lv + '</span>' +
+            '<span class="lvl-count">' + LEVELS[lv].length + '</span>' +
+            '</button>';
+        }).join('');
     box.querySelectorAll('.level-tab').forEach(function (b) {
       b.addEventListener('click', function () {
-        currentLevel = b.dataset.level;
+        var lv = b.dataset.level;
+        // 分片按需加载：数据没到就先拉，到了再渲染（保持接口不变）
+        if (window.DataLoader && window.DataLoader.ensure && !window.DataLoader.has(lv)) {
+          window.DataLoader.ensure(lv, function () {
+            currentLevel = lv;
+            VOCAB = LEVELS[currentLevel] || [];
+            renderLevelTabs();
+            renderVocab('');
+            var vc = document.getElementById('vocab-count');
+            if (vc) vc.textContent = VOCAB.length;
+          });
+          return;
+        }
+        currentLevel = lv;
         VOCAB = LEVELS[currentLevel] || [];
         renderLevelTabs();
         renderVocab('');
@@ -441,7 +652,7 @@
     var rows = q ? searchAll(q) : VOCAB;
 
     if (!rows.length) {
-      grid.innerHTML = '<p class="empty">' + T('notFound') + '</p>';
+      grid.innerHTML = emptyIll('search', 'notFound');
       return;
     }
     // 结果跨等级时，提示当前处于跨级搜索
@@ -454,7 +665,8 @@
       var card = window.SRS.getCard(v.hanzi);
       var mean = meaningOf(v);
       return '' +
-        '<div class="vocab-card' + (learned ? ' learned' : '') + '" data-word="' + esc(v.hanzi) + '">' +
+        '<div class="vocab-card' + (learned ? ' learned' : '') + '" data-word="' + esc(v.hanzi) +
+          '" tabindex="0" role="button" aria-label="' + esc(v.hanzi) + '">' +
           '<div class="vocab-hanzi">' + esc(v.hanzi) + '</div>' +
           '<div class="vocab-pinyin">' + esc(v.pinyin) + '</div>' +
           (v.han_viet ? '<div class="vocab-hanviet" title="Hán-Việt">' + ico('globe','vmeta-ico') + esc(v.han_viet) + '</div>' : '') +
@@ -477,13 +689,37 @@
     }
     grid.innerHTML = html;
 
+    // B·滑动翻页：记录当前过滤后的词序（供词卡左右滑/方向键切换）
+    window.__vocabOrder = rows.map(function (r) { return r.hanzi; });
     grid.querySelectorAll('.vocab-card').forEach(function (card) {
+      card.addEventListener('keydown', function (e) {
+        if ((e.key === 'Enter' || e.key === ' ') && e.target === card) {
+          e.preventDefault();
+          card.click();
+        }
+      });
       card.addEventListener('click', function (e) {
         if (e.target.dataset.mark) return;
         var w = card.dataset.word;
         // 从全局索引查（含跨级搜索结果），查不到也兜底为仅含汉字的对象
         var item = wordIndex()[w] || { hanzi: w };
         openVocabCard(item);
+      });
+      // D·长按 500ms → 快捷菜单（桌面右键等效）
+      var lpTimer = null;
+      card.addEventListener('touchstart', function (e) {
+        if (e.target.dataset && e.target.dataset.mark) return;
+        var w = card.dataset.word;
+        lpTimer = setTimeout(function () {
+          lpTimer = null;
+          openActionSheet(w);
+        }, 500);
+      }, { passive: true });
+      card.addEventListener('touchmove', function () { if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; } }, { passive: true });
+      card.addEventListener('touchend', function () { if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; } }, { passive: true });
+      card.addEventListener('contextmenu', function (e) {
+        e.preventDefault();
+        openActionSheet(card.dataset.word);
       });
     });
     grid.querySelectorAll('[data-mark]').forEach(function (btn) {
@@ -527,19 +763,80 @@
   }
 
   // ------------------------------------------------------------ 笔顺
-  var strokeCache = null;
+  // 分片加载：data/strokes-l1..l6.json + strokes-misc.json（按 HSK 等级拆，
+  // 原 strokes.json 4.7MB 一次全下）；打开笔顺只下该字所在分片并缓存，
+  // 列表页只下小索引 strokes-index.json（字序/等级/笔画数）。
+  var strokeCache = {};         // 已加载分片合并的字表
   var strokeToken = 0;          // openStroke 的并发令牌，见 openStroke 注释
-  function loadStrokes(cb) {
-    if (strokeCache) { cb(strokeCache); return; }
+  var strokeShardsDone = {};    // 分片名 -> true
+  var strokeShardWaiters = {};  // 分片名 -> [cb]
+  var strokeIndex = null;       // 字 -> [等级(0=无等级), 笔画数]
+  var strokeOrder = null;       // 索引字序（原 strokes.json 顺序）
+  var strokeIndexWaiters = null;
+  var STROKE_V = {"l1": "0215f10d", "l2": "67f8a7a5", "l3": "cebc05a6", "l4": "855cc92f", "l5": "8c389f11", "l6": "57489874", "misc": "78ba329e", "index": "c6651825"};
+
+  function strokeShardName(lv) {
+    return (lv >= 1 && lv <= 6) ? 'l' + lv : 'misc';
+  }
+
+  function loadStrokeIndex(cb) {
+    if (strokeIndex) { cb(strokeIndex, strokeOrder); return; }
+    if (strokeIndexWaiters) { strokeIndexWaiters.push(cb); return; }
+    strokeIndexWaiters = [cb];
     var xhr = new XMLHttpRequest();
-    xhr.open('GET', 'data/strokes.json');
+    xhr.open('GET', 'data/strokes-index.json?v=' + STROKE_V.index);
+    function done(idx, order) {
+      strokeIndex = idx; strokeOrder = order;
+      var ws = strokeIndexWaiters; strokeIndexWaiters = null;
+      ws.forEach(function (w) { w(idx, order); });
+    }
     xhr.onload = function () {
-      try { strokeCache = JSON.parse(xhr.responseText).chars || {}; }
-      catch (e) { strokeCache = {}; }
-      cb(strokeCache);
+      try {
+        var d = JSON.parse(xhr.responseText);
+        var idx = {}, order = [];
+        for (var i = 0; i < d.order.length; i++) {
+          var ch = d.order[i];
+          idx[ch] = [parseInt(d.lv[i], 10) || 0, d.counts[i]];
+          order.push(ch);
+        }
+        done(idx, order);
+      } catch (e) { done({}, []); }
     };
-    xhr.onerror = function () { strokeCache = {}; cb(strokeCache); };
+    xhr.onerror = function () { done({}, []); };
     xhr.send();
+  }
+
+  function loadStrokeShard(name, cb) {
+    if (strokeShardsDone[name]) { cb(true); return; }
+    if (strokeShardWaiters[name]) { strokeShardWaiters[name].push(cb); return; }
+    strokeShardWaiters[name] = [cb];
+    var xhr = new XMLHttpRequest();
+    xhr.open('GET', 'data/strokes-' + name + '.json?v=' + STROKE_V[name]);
+    function done(ok) {
+      if (ok) strokeShardsDone[name] = true;   // 失败不标记，下次可重试
+      var ws = strokeShardWaiters[name] || [];
+      delete strokeShardWaiters[name];
+      ws.forEach(function (w) { w(ok); });
+    }
+    xhr.onload = function () {
+      try {
+        var chars = JSON.parse(xhr.responseText).chars || {};
+        Object.keys(chars).forEach(function (k) { strokeCache[k] = chars[k]; });
+        done(true);
+      } catch (e) { done(false); }
+    };
+    xhr.onerror = function () { done(false); };
+    xhr.send();
+  }
+
+  /** 只加载 ch 所在等级分片，cb(合并字表, 是否加载成功) */
+  function loadStrokeChar(ch, cb) {
+    if (strokeCache[ch]) { cb(strokeCache, true); return; }
+    loadStrokeIndex(function (idx) {
+      var info = idx[ch];
+      var name = strokeShardName(info ? info[0] : 0);
+      loadStrokeShard(name, function (ok) { cb(strokeCache, ok); });
+    });
   }
 
   var HANZI_PAGE = 600;
@@ -548,16 +845,16 @@
   function renderHanzi(filter) {
     var box = document.getElementById('hanzi-list');
     var q = (filter || '').trim();
-    loadStrokes(function (strokes) {
-      var keys = Object.keys(strokes);
+    loadStrokeIndex(function (idx, order) {
+      var keys = order.slice();
       if (q) keys = keys.filter(function (k) { return k.indexOf(q) !== -1; });
-      if (!keys.length) { box.innerHTML = '<p class="empty">' + T('notFound') + '</p>'; return; }
+      if (!keys.length) { box.innerHTML = emptyIll('pen', 'notFound'); return; }
       var slice = keys.slice(0, hanziShown);
       var html = slice.map(function (k) {
-        var s = strokes[k];
+        var s = idx[k];
         return '<button class="hanzi-chip" data-char="' + esc(k) + '">' +
           '<span class="chip-char">' + esc(k) + '</span>' +
-          '<span class="chip-meta">' + s.stroke_count + ' ' + T('strokes') + '</span></button>';
+          '<span class="chip-meta">' + s[1] + ' ' + T('strokes') + '</span></button>';
       }).join('');
       if (keys.length > hanziShown) {
         html += '<div class="load-more-wrap"><button id="hanzi-more" class="btn btn-outline">' +
@@ -675,6 +972,152 @@
         openStroke(drawable[0].char, vocabCardItem);
       }
     });
+    // B2·词卡跟手滑动：拖动实时位移+微旋转，下一张在卡后露出；
+    // 松手按位移/速度飞出换词或回弹。reduced-motion 直接切换。
+    (function bindSwipe() {
+      var modal = document.getElementById('vocab-modal');
+      var card = modal.querySelector('.vocab-modal-card');
+      var peek = document.createElement('div');
+      peek.className = 'vm-peek';
+      peek.setAttribute('aria-hidden', 'true');
+      modal.insertBefore(peek, card);
+      var sx = 0, sy = 0, st = 0, dx = 0, tracking = false, dragging = false;
+      function reduced() {
+        return window.matchMedia &&
+          window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      }
+      function peekWord(dir) {
+        var order = window.__vocabOrder || [];
+        if (!vocabCardItem || order.length < 2) return '';
+        var cur = order.indexOf(vocabCardItem.hanzi);
+        if (cur === -1) return '';
+        return order[(cur + dir + order.length) % order.length];
+      }
+      function reset(animate) {
+        card.style.transition = animate
+          ? 'transform .28s cubic-bezier(.22,.61,.36,1), opacity .28s ease' : '';
+        card.style.transform = '';
+        card.style.opacity = '';
+        peek.style.opacity = '0';
+      }
+      modal.addEventListener('touchstart', function (e) {
+        if (e.touches.length !== 1) return;
+        if (e.target.closest && e.target.closest('button, a, input, .vm-wl-panel')) return;
+        sx = e.touches[0].clientX;
+        sy = e.touches[0].clientY;
+        st = Date.now();
+        dx = 0;
+        tracking = true;
+        dragging = false;
+        card.style.transition = '';
+      }, { passive: true });
+      modal.addEventListener('touchmove', function (e) {
+        if (!tracking || e.touches.length !== 1) return;
+        var mx = e.touches[0].clientX - sx;
+        var my = e.touches[0].clientY - sy;
+        if (!dragging) {
+          if (Math.abs(mx) < 8 || Math.abs(mx) < Math.abs(my)) return;
+          dragging = true;
+        }
+        e.preventDefault();
+        dx = mx;
+        if (reduced()) return;
+        card.style.transform = 'translateX(' + dx + 'px) rotate(' + (dx / 28) + 'deg)';
+        card.style.opacity = String(1 - Math.min(Math.abs(dx) / 700, 0.3));
+        peek.textContent = peekWord(dx < 0 ? 1 : -1);
+        var p = Math.min(Math.abs(dx) / 90, 1);
+        peek.style.opacity = String(p);
+        peek.style.transform = 'translate(-50%,-50%) scale(' + (0.94 + 0.06 * p) + ')';
+      }, { passive: false });
+      function endSwipe() {
+        if (!tracking) return;
+        tracking = false;
+        if (!dragging) { reset(false); return; }
+        dragging = false;
+        var dt = Math.max(Date.now() - st, 1);
+        var velocity = Math.abs(dx) / dt;   // px/ms
+        var dir = dx < 0 ? 1 : -1;
+        var commit = Math.abs(dx) > 70 || (Math.abs(dx) > 24 && velocity > 0.45);
+        if (!commit) { reset(true); return; }
+        if (reduced()) { reset(false); swipeVocab(dir); return; }
+        card.style.transition = 'transform .22s ease-in, opacity .22s ease-in';
+        card.style.transform = 'translateX(' + (dx < 0 ? -110 : 110) + 'vw) rotate(' +
+          (dx < 0 ? -10 : 10) + 'deg)';
+        card.style.opacity = '0';
+        setTimeout(function () {
+          swipeVocab(dir);
+          reset(false);
+          if (card.animate) {
+            card.animate([
+              { transform: 'translateX(' + (-dir * 36) + 'px)', opacity: 0.4 },
+              { transform: 'translateX(0)', opacity: 1 }
+            ], { duration: 240, easing: 'cubic-bezier(.22,.61,.36,1)' });
+          }
+        }, 210);
+      }
+      modal.addEventListener('touchend', endSwipe, { passive: true });
+      modal.addEventListener('touchcancel', function () {
+        tracking = false; dragging = false; reset(true);
+      }, { passive: true });
+      // 桌面：方向键（带滑入动画）
+      document.addEventListener('keydown', function (e) {
+        if (!modal.classList.contains('open')) return;
+        var dir = e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0;
+        if (!dir) return;
+        swipeVocab(dir);
+        if (!reduced() && card.animate) {
+          card.animate([
+            { transform: 'translateX(' + (-dir * 36) + 'px)', opacity: 0.4 },
+            { transform: 'translateX(0)', opacity: 1 }
+          ], { duration: 240, easing: 'cubic-bezier(.22,.61,.36,1)' });
+        }
+      });
+    })();
+    // D·长按快捷菜单
+    function openActionSheet(word) {
+      if (!word) return;
+      var sheet = document.getElementById('action-sheet');
+      if (!sheet) return;
+      document.getElementById('sheet-word').textContent = word;
+      sheet.classList.add('open');
+      sheet.setAttribute('aria-hidden', 'false');
+      var item = wordIndex()[word] || { hanzi: word };
+      sheet.querySelectorAll('[data-sheet]').forEach(function (btn) {
+        btn.onclick = function () {
+          sheet.classList.remove('open');
+          sheet.setAttribute('aria-hidden', 'true');
+          var act = btn.dataset.sheet;
+          if (act === 'view') openVocabCard(item);
+          else if (act === 'mark') {
+            if (progress.learned[word]) {
+              delete progress.learned[word];
+              if (global.showToast) global.showToast(T('unmarked', 'Đã bỏ đánh dấu · 已取消标记'));
+            } else {
+              progress.learned[word] = Date.now();
+              if (window.DailyGoal) window.DailyGoal.record('newWord', 1);
+              if (global.showToast) global.showToast(T('marked', 'Đã đánh dấu · 已标记'));
+            }
+            save();
+            updateBadge();
+            renderVocab(document.getElementById('search-input').value, false);
+          } else if (act === 'stroke') {
+            var drawable = drawableChars(item);
+            if (drawable.length > 1) openCharPicker(item.hanzi, drawable, item);
+            else if (drawable.length === 1) openStroke(drawable[0].char, item);
+            else if (global.showToast) global.showToast(T('strokeFail', 'Không tải được dữ liệu nét chữ · 笔顺数据加载失败'));
+          }
+        };
+      });
+    }
+    function swipeVocab(dir) {
+      var order = window.__vocabOrder || [];
+      if (!vocabCardItem || order.length < 2) return;
+      var cur = order.indexOf(vocabCardItem.hanzi);
+      if (cur === -1) return;
+      var next = (cur + dir + order.length) % order.length;
+      var item = wordIndex()[order[next]] || { hanzi: order[next] };
+      openVocabCard(item);
+    }
     document.getElementById('vm-mark').addEventListener('click', function () {
       if (!vocabCardItem) return;
       var w = vocabCardItem.hanzi;
@@ -690,398 +1133,29 @@
       renderVocab(document.getElementById('search-input').value, false);
       refreshGoalBadge();
     });
-    document.getElementById('vm-assess').addEventListener('click', function () {
-      if (!vocabCardItem) return;
-      var w = vocabCardItem.hanzi;
-      openAssess({
-        text: w,
-        pinyin: vocabCardItem.pinyin || '',
-        audioKey: vocabCardItem.has_audio ? ('w_' + w) : null
-      });
-    });
-  }
-
-  // ======================================================== 发音评测
-  var assessRec = null;        // SpeechAssess.Recorder
-  var assessBusy = false;      // 提交中，禁用按钮防重复扣额度
-  var assessTarget = null;     // {text, pinyin, audioKey}
-
-  function asT(key, fallback) {
-    var t = window.I18N && window.I18N.t ? window.I18N.t(key) : '';
-    return (t && t !== key) ? t : fallback;
-  }
-
-  function openAssess(opts) {
-    if (!window.SpeechAssess) return;
-    assessTarget = opts;
-    var m = document.getElementById('assess-modal');
-    if (!m) return;
-
-    document.getElementById('as-target').textContent = opts.text || '';
-    document.getElementById('as-pinyin').textContent = opts.pinyin || '';
-
-    // 每次打开都回到「待录音」状态
-    document.getElementById('as-result').hidden = true;
-    var st = document.getElementById('as-status');
-    st.hidden = true;
-    st.textContent = '';
-    st.className = 'as-status';
-    document.getElementById('as-meter-fill').style.width = '0%';
-    document.getElementById('as-timer').textContent = '';
-    var mic = document.getElementById('as-mic');
-    mic.classList.remove('recording');
-    mic.disabled = false;
-    assessBusy = false;
-
-    if (!window.SpeechAssess.configured()) {
-      asStatus('info', asT('asNeedSetup',
-        'Chưa cấu hình dịch vụ chấm điểm. Vào Cài đặt → Dịch vụ chấm điểm phát âm để nhập địa chỉ máy chủ.'));
-      mic.disabled = true;
-    }
-    m.classList.add('open');
-    document.body.classList.add('modal-open');
-  }
-
-  function closeAssess() {
-    var m = document.getElementById('assess-modal');
-    if (m) m.classList.remove('open');
-    if (assessRec) { assessRec.cancel(); assessRec = null; }
-    var mic = document.getElementById('as-mic');
-    if (mic) { mic.classList.remove('recording'); mic.disabled = false; }
-    assessBusy = false;
-    document.body.classList.remove('modal-open');
-  }
-
-  function asStatus(kind, msg) {
-    var st = document.getElementById('as-status');
-    st.hidden = false;
-    st.textContent = msg;
-    st.className = 'as-status ' + kind;
-  }
-
-  function asFormatSec(ms) {
-    return (ms / 1000).toFixed(1) + 's';
-  }
-
-  function toggleRecord() {
-    if (assessBusy) return;
-    if (!window.SpeechAssess || !assessTarget) return;
-    var mic = document.getElementById('as-mic');
-    var meter = document.getElementById('as-meter-fill');
-    var timer = document.getElementById('as-timer');
-    var st = document.getElementById('as-status');
-    st.hidden = true;
-
-    // 正在录 → 停止并提交
-    if (assessRec) {
-      var out = assessRec.stop();
-      assessRec = null;
-      mic.classList.remove('recording');
-      meter.style.width = '0%';
-      if (!out || out.ms < window.SpeechAssess.MIN_MS) {
-        timer.textContent = '';
-        asStatus('err', asT('asTooShort', 'Thu âm quá ngắn, hãy đọc to và rõ ràng.'));
-        return;
-      }
-      timer.textContent = asFormatSec(out.ms);
-      submitAssess(out);
-      return;
-    }
-
-    // 开始录
-    var rec = new window.SpeechAssess.Recorder();
-
-    // 预检：把「权限已被拒绝」这种情况提前查出来。
-    // 浏览器的 getUserMedia 在已拒绝时**不会再弹窗**，
-    // 只是一句 Failed to fetch，学员完全不知道该做什么。
-    if (!rec.supported()) {
-      asStatus('err', asT('asNoSupport',
-        'Trình duyệt này không hỗ trợ ghi âm. '
-        + 'Hãy mở bằng Chrome, Safari hoặc trình duyệt hệ thống.'));
-      return;
-    }
-    // 注意：APK 内走的是原生 AudioRecord，浏览器的 permissions API
-    // 与系统权限不是一回事，在那里查会得到误导性的结果 —— 跳过。
-    var inApp = document.documentElement.classList.contains('in-app');
-    if (!inApp && navigator.permissions && navigator.permissions.query) {
-      try {
-        navigator.permissions.query({ name: 'microphone' }).then(function (st) {
-          if (st.state === 'denied') {
-            asStatus('err', asT('asDenied',
-              'Quyền micrô đã bị chặn. Bấm biểu tượng ổ khóa cạnh thanh địa chỉ, '
-              + 'cho phép Micrô rồi tải lại trang.'));
-          }
-        }).catch(function () { /* 部分浏览器不支持该查询，忽略 */ });
-      } catch (e) { /* 忽略 */ }
-    }
-    rec.onLevel = function (rms) {
-      // RMS → 0~100%，做平方根压缩让小声也可见
-      var pct = Math.min(100, Math.round(Math.sqrt(rms) * 160));
-      meter.style.width = pct + '%';
-    };
-    rec.onTick = function () { timer.textContent = asFormatSec(rec.elapsed()); };
-    // 超时（15 秒）自动停止：Recorder 内部已经丢弃了音频并复位自己，
-    // 这里必须同步 UI —— 否则按钮一直停在「录音中」，
-    // 用户再点一下只会拿到空结果、被判成「录音太短」。
-    rec.onTimeout = function () {
-      if (assessRec === rec) assessRec = null;
-      mic.classList.remove('recording');
-      meter.style.width = '0%';
-      timer.textContent = '';
-      asStatus('err', asT('asTooLong',
-        'Đã dừng ghi sau 15 giây. Hãy bấm lại để ghi lại từ đầu.'));
-    };
-
-    rec.start().then(function () {
-      assessRec = rec;
-      mic.classList.add('recording');
-    }).catch(function (e) {
-      var code = e && e.name;
-      var ecode = e && e.code;
-      if (ecode === 'permission_denied') {
-        // APK 内：系统「麦克风」权限没拿到（用户在系统弹窗里选了拒绝，
-        // 或勾了「不再询问」）。
-        // 这里**必须**给出系统设置路径 —— APK 里没有浏览器地址栏可以点，
-        // 之前那句「去浏览器设置里允许麦克风」在这里是彻底的错误指引。
-        asStatus('err', asT('asPermDeniedApk',
-          'Chưa được cấp quyền micrô. Vui lòng vào '
-          + 'Cài đặt hệ thống → Ứng dụng → 越学中文 → Quyền → Micrô '
-          + '→ Luôn cho phép, rồi mở lại ứng dụng.'));
-      } else if (ecode === 'not_readable') {
-        asStatus('err', asT('asMicBusy',
-          'Không mở được micrô (có thể đang được ứng dụng khác chiếm). '
-          + 'Hãy đóng các ứng dụng gọi thoại/ghi âm rồi thử lại.'));
-      } else if (code === 'NotAllowedError') {
-        asStatus('err', asT('asDenied',
-          'Bị từ chối quyền thu âm. Hãy cấp quyền Micrô cho ứng dụng trong cài đặt hệ thống.'));
-      } else if (code === 'NotFoundError') {
-        asStatus('err', asT('asNoMic', 'Không tìm thấy micrô.'));
-      } else if (code === 'NotReadableError' || ecode === 'audio_context') {
-        // 麦克风被系统独占或音频服务起不来。实测 vivo/Android16 上原生录音
-        // 正常、但 WebView 的 getUserMedia 会抛 NotReadableError，
-        // 这里给出可操作的指引，而不是把 Chromium 的英文原文抛给用户。
-        asStatus('err', asT('asMicBusy',
-          'Không mở được micrô (có thể đang được ứng dụng khác chiếm). '
-          + 'Hãy đóng các ứng dụng gọi thoại/ghi âm rồi thử lại, '
-          + 'hoặc vào Cài đặt → Ứng dụng → 越学中文 → Quyền → Micrô → Luôn cho phép.'));
-      } else if (code === 'unsupported' || (e && e.message) === 'unsupported') {
-        // 网页环境缺少 getUserMedia / AudioContext。
-        // 最常见于「在 App 内置浏览器里打开网页」（微信、应用内置浏览器等），
-        // 这类容器普遍禁掉麦克风，必须换系统浏览器。
-        asStatus('err', asT('asNoSupport',
-          'Trình duyệt này không hỗ trợ ghi âm. '
-          + 'Hãy mở bằng Chrome, Safari hoặc trình duyệt hệ thống.'));
-      } else if (inApp) {
-        // 其余错误在 APK 里都是原生侧的问题，浏览器那套指引在这里没意义。
-        console.warn('[assess] 录音失败（APK）', code, ecode, e && e.message, e);
-        asStatus('err', asT('asRecFailApk',
-          'Không ghi được âm thanh. Hãy thử lại; nếu vẫn lỗi, '
-          + 'mở lại ứng dụng và kiểm tra quyền Micrô trong Cài đặt hệ thống.'));
-      } else {
-        // 其余一律给出「浏览器 + 站点」两个层面的排查指引，
-        // 并把真实错误名写进 console，方便对方报障时定位。
-        console.warn('[assess] 录音失败', code, e && e.message, e);
-        asStatus('err', asT('asRecFail2',
-          'Không ghi được âm thanh. '
-          + 'Nếu trình duyệt chưa hỏi xin quyền, hãy bấm biểu tượng ổ khóa '
-          + 'cạnh thanh địa chỉ → cho phép Micrô → tải lại trang. '
-          + 'Nếu vẫn lỗi, hãy thử trình duyệt khác.'));
-      }
-    });
-  }
-
-  function submitAssess(out) {
-    if (!window.SpeechAssess || !assessTarget) return;
-    assessBusy = true;
-    document.getElementById('as-mic').disabled = true;
-    asStatus('info', asT('asScoring', 'Đang chấm điểm...'));
-
-    window.SpeechAssess.assess(assessTarget.text, out.bytes, out.ms).then(function (r) {
-      assessBusy = false;
-      document.getElementById('as-mic').disabled = false;
-      document.getElementById('as-status').hidden = true;
-      renderAssess(r);
-    }).catch(function (e) {
-      assessBusy = false;
-      document.getElementById('as-mic').disabled = false;
-      var msg = (e && e.message) || asT('asErr', 'Lỗi không xác định.');
-      if (e && e.code === 'not_configured') {
-        msg = asT('asNeedSetup', 'Chưa cấu hình dịch vụ chấm điểm.');
-      }
-      asStatus('err', msg);
-    });
-  }
-
-  function renderAssess(r) {
-    var box = document.getElementById('as-result');
-    if (!box) return;
-    box.hidden = false;
-
-    // 归一化：服务端有可能只回 `ok:true` 而漏掉 score/words，
-    // 或者把分数写成字符串。历史上这里直接读 `r.score.phone`，
-    // 遇到畸形响应会抛 TypeError，catch 之后把英文异常原文甩给用户。
-    // 现在任何缺字段/类型不对都当成 0，页面永远能正常渲染。
-    r = (r && typeof r === 'object') ? r : {};
-    var score = (r.score && typeof r.score === 'object') ? r.score : {};
-    function num(v) {
-      var n = typeof v === 'number' ? v : parseFloat(v);
-      return (isFinite(n) ? n : 0);
-    }
-
-    var sc = num(score.overall);
-    var el = document.getElementById('as-score');
-    if (el) {
-      el.textContent = sc;
-      el.className = 'as-score' + (sc >= 80 ? '' : sc >= 60 ? ' mid' : ' low');
-    }
-
-    // 四个分项
-    var dims = [
-      ['asDimPhone', num(score.phone),   'Âm tự'],
-      ['asDimTone',  num(score.tone),    'Thanh điệu'],
-      ['asDimFlu',   num(score.fluency), 'Trôi chảy'],
-      ['asDimComp',  num(compScore(r)),  'Đầy đủ']
-    ];
-    var dimsBox = document.getElementById('as-dims');
-    if (dimsBox) {
-      dimsBox.innerHTML = dims.map(function (d) {
-        return '<div class="as-dim"><b>' + (d[1] > 0 ? d[1] : '—') + '</b><span>' +
-               asT(d[0], d[2]) + '</span></div>';
-      }).join('');
-    }
-
-    // 逐字得分
-    // 调试：如果服务器带了讯飞的原始返回（_raw），显示出来。
-    // 这样「0 分无明细」时能直接看到讯飞到底返回了什么，不用再靠猜。
-    if (r && r._raw) {
-      var rawBox = document.getElementById('as-raw');
-      if (rawBox) {
-        rawBox.textContent = '讯飞原始返回：' + r._raw;
-        rawBox.hidden = false;
-      }
-    }
-
-    var chars = [];
-    (r.words || []).forEach(function (w) {
-      (w.chars || []).forEach(function (c) { chars.push(c); });
-    });
-    document.getElementById('as-chars').innerHTML = chars.map(function (c) {
-      var cls = c.sc >= 80 ? 'good' : c.sc >= 60 ? 'ok' : 'bad';
-      return '<div class="as-char ' + cls + '"><div class="c">' + esc(c.w) +
-             '</div><div class="s">' + c.sc + '</div></div>';
-    }).join('');
-
-    // 针对性建议：优先指出读得最差的字
-    var tip = document.getElementById('as-tip');
-    var worst = chars.slice().sort(function (a, b) { return a.sc - b.sc; })[0];
-    if (!chars.length) {
-      tip.textContent = asT('asNoChar', 'Không nhận được dữ liệu chi tiết.');
-    } else if (sc >= 85) {
-      tip.textContent = asT('asGreat', 'Phát âm rất tốt! Tiếp tục duy trì.');
-    } else if (worst && worst.sc < 60) {
-      tip.textContent = asT('asFocus', 'Hãy chú ý đọc rõ chữ “') + worst.w + '”.';
-    } else if (r.score && r.score.tone > 0 && r.score.tone < 70) {
-      tip.textContent = asT('asToneFocus', 'Thanh điệu chưa chính xác, hãy tập trung cao độ ngoặc.');
-    } else {
-      tip.textContent = asT('asRetry', 'Nghe lại bản chuẩn rồi đọc lại nhé.');
-    }
-  }
-
-  function compScore(r) {
-    // 完整度：识别到的字 / 目标字数
-    var total = (assessTarget && assessTarget.text ? assessTarget.text.length : 0);
-    var got = 0;
-    (r.words || []).forEach(function (w) { got += (w.chars || []).length; });
-    if (!total || !got) return 0;
-    return Math.round(Math.min(100, got / total * 100));
-  }
-
-  function initAssess() {
-    document.querySelectorAll('[data-close-assess]').forEach(function (el) {
-      el.addEventListener('click', closeAssess);
-    });
-    var mic = document.getElementById('as-mic');
-    if (mic) mic.addEventListener('click', toggleRecord);
-
-    var again = document.getElementById('as-again');
-    if (again) {
-      again.addEventListener('click', function () {
-        document.getElementById('as-result').hidden = true;
-        document.getElementById('as-status').hidden = true;
-        document.getElementById('as-timer').textContent = '';
-        document.getElementById('as-meter-fill').style.width = '0%';
-      });
-    }
-
-    var play = document.getElementById('as-play');
-    if (play) {
-      play.addEventListener('click', function () {
-        if (!assessTarget) return;
-        speak(assessTarget.text, {
-          audioKey: assessTarget.audioKey || null
-        });
-      });
-    }
-
-    // 设置页：评测服务地址
-    var input = document.getElementById('ise-endpoint');
-    var save = document.getElementById('btn-ise-save');
-    var state = document.getElementById('ise-state');
-    if (input && window.SpeechAssess) {
-      input.value = window.SpeechAssess.endpoint();
-      var paint = function () {
-        if (!state) return;
-        var on = window.SpeechAssess.configured();
-        state.textContent = on
-          ? asT('asSvcOn', 'Đã cấu hình: ') + window.SpeechAssess.endpoint()
-          : asT('asSvcOff', 'Chưa cấu hình — tính năng chấm điểm phát âm đang tắt.');
-        state.className = 'ise-state' + (on ? ' on' : '');
-      };
-      paint();
-      if (save) {
-        save.addEventListener('click', function () {
-          var v = (input.value || '').trim();
-          window.SpeechAssess.setEndpoint(v);
-          paint();
-          if (state) {
-            state.textContent = v
-              ? asT('asSvcSaved', 'Đã lưu. Thử chấm điểm một từ để kiểm tra kết nối.')
-              : asT('asSvcOff', 'Chưa cấu hình — tính năng chấm điểm phát âm đang tắt.');
-          }
-        });
-      }
-    }
-
-    // 设置页：代理访问口令（服务端配了 X-Proxy-Key 才需要）
-    var keyInput = document.getElementById('ise-proxy-key');
-    var keySave = document.getElementById('btn-ise-key-save');
-    if (keyInput && window.SpeechAssess) {
-      keyInput.value = window.SpeechAssess.proxyKey();
-      if (keySave) {
-        keySave.addEventListener('click', function () {
-          var v = (keyInput.value || '').trim();
-          window.SpeechAssess.setProxyKey(v);
-          keyInput.value = v;
-          toast(v
-            ? asT('asKeySaved', 'Đã lưu mật khẩu truy cập proxy.')
-            : asT('asKeyCleared', 'Đã xóa mật khẩu truy cập proxy.'));
-        });
-      }
-    }
   }
 
   var writer = null;
-  function openStroke(ch, item) {
-    // 打开令牌：loadStrokes 首次是异步 XHR，回调到达时用户可能已经
+  function openStroke(ch, item, silent) {
+    // 打开令牌：分片加载首次是异步 XHR，回调到达时用户可能已经
     // 关闭了弹窗或又打开了别的字。用令牌把过期回调丢弃，
     // 否则会出现「关掉笔顺后它又自己弹出来」的幽灵弹窗。
     var token = ++strokeToken;
     strokeOpenArgs = { ch: ch, item: item };   // 供切换语言时重新打开
     var modal = document.getElementById('stroke-modal');
-    loadStrokes(function (strokes) {
+    loadStrokeChar(ch, function (strokes, strokeOk) {
       if (token !== strokeToken) return;       // 已过期：弹窗已关或已改开别的字
       var s = strokes[ch];
-      if (!s) { speak(ch); return; }
+      if (!s) {
+        if (!silent) {
+          speak(ch);
+          // 数据加载失败（网络/file 协议）时明确告知，避免「点了没反应」
+          if (!strokeOk) {
+            if (global.showToast) global.showToast(T('strokeFail', 'Không tải được dữ liệu nét chữ · 笔顺数据加载失败'));
+          }
+        }
+        return;
+      }
       document.getElementById('stroke-char').textContent = ch;
       document.getElementById('stroke-meta').textContent =
         s.stroke_count + ' ' + T('strokes') + (s.radical ? ' · ' + T('radical') + ' ' + s.radical : '');
@@ -1101,9 +1175,16 @@
       // 旧版 2.x 是 create(character, target, options)——传反会让 target
       // 位置拿到数据对象，直接抛 "Cannot read properties of undefined (reading 'toUpperCase')"
       // 另外 3.x 默认通过 charDataLoader 从 CDN 拉数据，离线 App 必须喂本地笔顺数据
+      // hanzi-writer 懒加载：打开笔顺才注入，令牌防过期回调
+      if (!window.HanziWriter) {
+        window.DataLoader.ensureScript('vendor/hanzi-writer.min.js', 'HanziWriter', function (err) {
+          if (!err && token === strokeToken) openStroke(ch, item, silent);
+        });
+        return;
+      }
       writer = window.HanziWriter.create(target, ch, {
         width: 220, height: 220, padding: 12,
-        strokeColor: '#0f766e', radicalColor: '#dc2626',
+        strokeColor: '#b44334', radicalColor: '#dc2626',
         outlineColor: '#ddd', drawingColor: '#333',
         showOutline: true, strokeAnimationSpeed: 0.9, delayBetweenStrokes: 320,
         charDataLoader: function (char, onComplete, onError) {
@@ -1117,6 +1198,7 @@
 
   /** 开始笔顺书写评分 */
   function startStrokeQuiz(ch, total) {
+    if (!writer) return;   // hanzi-writer 懒加载未完成时点评分不报错
     var target = document.getElementById('stroke-target');
     var opts = window.StrokeScore.buildQuizOptions(ch, total, function (r) {
       showStrokeResult(r);
@@ -1191,15 +1273,39 @@
       var ch = document.getElementById('stroke-char').textContent;
       var total = (window.StrokeScore.get(ch) || {}).total || 0;
       if (!total) {
-        // 从笔顺数据里取总笔画
-        loadStrokes(function (st) {
-          if (st[ch]) startStrokeQuiz(ch, st[ch].stroke_count);
-          else writer.quiz({ showHintAfterMisses: 2 });
+        // 从分片索引/分片数据取总笔画（原 loadStrokes 已随拆分删除）；
+        // 无数据时优雅降级为无评分练习，不报错
+        loadStrokeIndex(function (idx) {
+          var info = idx && idx[ch];
+          if (info && info[1]) { startStrokeQuiz(ch, info[1]); return; }
+          loadStrokeChar(ch, function (st) {
+            if (st[ch]) startStrokeQuiz(ch, st[ch].stroke_count);
+            else writer.quiz({ showHintAfterMisses: 2 });
+          });
         });
       } else {
         startStrokeQuiz(ch, total);
       }
     });
+  }
+
+
+  /* A5 答题反馈条：答错停留看正确答案+释义，点「继续」才推进 */
+  function answerFeedback(box, ok, answerHtml, onContinue) {
+    var old = box.querySelector('.answer-feedback');
+    if (old) old.remove();
+    var fb = document.createElement('div');
+    fb.className = 'answer-feedback ' + (ok ? 'ok' : 'err');
+    fb.setAttribute('role', 'status');
+    fb.innerHTML = '<div class="fb-title">' +
+      esc(ok ? T('fbRight') : T('fbWrong')) + '</div>' +
+      '<div class="fb-body">' + answerHtml + '</div>' +
+      '<button type="button" class="btn btn-primary fb-continue">' +
+      esc(T('fbContinue')) + '</button>';
+    box.appendChild(fb);
+    var btn = fb.querySelector('.fb-continue');
+    btn.addEventListener('click', function () { fb.remove(); onContinue(); });
+    btn.focus({ preventScroll: true });
   }
 
   // ------------------------------------------------------------ SRS
@@ -1211,6 +1317,7 @@
       '<div class="srs-stat"><div class="srs-num">' + st.due + '</div><div class="srs-lbl">' + T('dueToday') + '</div></div>' +
       '<div class="srs-stat"><div class="srs-num">' + st.mastered + '</div><div class="srs-lbl">' + T('mastered') + '</div></div>' +
       '<div class="srs-stat"><div class="srs-num">' + st.total + '</div><div class="srs-lbl">' + T('learned') + '</div></div>';
+    updateReviewBadge();
   }
 
   var srsState = null;
@@ -1221,7 +1328,7 @@
       VOCAB.length ? VOCAB : allWords(), 10, learnedPool);
     var box = document.getElementById('srs-area');
     if (!pool.length) {
-      box.innerHTML = '<p class="empty">' + T('noDue') + '</p>';
+      box.innerHTML = emptyIll('review', 'noDue');
       return;
     }
     srsState = { pool: pool, idx: 0, right: 0 };
@@ -1240,20 +1347,47 @@
     var w = srsState.pool[srsState.idx];
     var item = allWords().filter(function (x) { return x.hanzi === w; })[0] || {};
     var card = window.SRS.getCard(w);
-    var opts = buildOptions(w, item);
+    var grades = [
+      { q: 1, key: 'srsForgot' }, { q: 3, key: 'srsFuzzy' },
+      { q: 4, key: 'srsKnow' }, { q: 5, key: 'srsEasy' }
+    ];
     box.innerHTML =
       '<div class="quiz-q">' + (srsState.idx + 1) + '/' + srsState.pool.length +
         (card ? ' · ' + ico('chart','inline-ico') + card.interval + 'd' : '') + '</div>' +
-      '<div class="quiz-prompt">' + esc(w) + '</div>' +
-      '<div class="quiz-pinyin">' + esc(item.pinyin || '') + '</div>' +
-      (item.han_viet ? '<div class="quiz-hanviet">' + ico('globe','inline-ico') + esc(item.han_viet) + '</div>' : '') +
-      '<div class="quiz-opts">' + opts.map(function (o) {
-        return '<button class="quiz-opt" data-answer="' + esc(o.answer) + '">' + esc(o.label) + '</button>';
+      '<button type="button" class="srs-flip" id="srs-flip" aria-expanded="false">' +
+        '<div class="srs-word">' + esc(w) + '</div>' +
+        '<div class="srs-hint">' + esc(T('srsTapFlip')) + '</div>' +
+        '<div class="srs-answer" hidden>' +
+          '<div class="srs-pinyin">' + esc(item.pinyin || '') + '</div>' +
+          (item.han_viet ? '<div class="srs-hanviet">' + ico('globe','inline-ico') + esc(item.han_viet) + '</div>' : '') +
+          '<div class="srs-mean">' + esc(meaningOf(item) || '') + '</div>' +
+          (item.en ? '<div class="srs-en">' + esc(item.en) + '</div>' : '') +
+        '</div>' +
+      '</button>' +
+      '<div class="srs-grades" id="srs-grades" hidden>' + grades.map(function (g) {
+        var days = window.SRS.preview ? window.SRS.preview(w, g.q) : 1;
+        return '<button type="button" class="srs-grade g' + g.q + '" data-grade="' + g.q + '">' +
+          '<b>' + esc(T(g.key)) + '</b>' +
+          '<small>' + days + ' ' + esc(T('srsDayUnit')) + '</small></button>';
       }).join('') + '</div>';
-    box.querySelectorAll('.quiz-opt').forEach(function (b) {
+    var flip = box.querySelector('#srs-flip');
+    var gradesBox = box.querySelector('#srs-grades');
+    var flipped = false;
+    flip.addEventListener('click', function () {
+      if (flipped) return;
+      flipped = true;
+      flip.classList.add('flipped');
+      flip.setAttribute('aria-expanded', 'true');
+      flip.querySelector('.srs-hint').hidden = true;
+      flip.querySelector('.srs-answer').hidden = false;
+      gradesBox.hidden = false;
+      speak(w, { audioKey: item.has_audio ? ('w_' + w) : null });
+    });
+    gradesBox.querySelectorAll('.srs-grade').forEach(function (b) {
       b.addEventListener('click', function () {
-        var ok = b.dataset.answer === w;
-        window.SRS.review(w, ok ? 4 : 1);
+        var q = parseInt(b.dataset.grade, 10);
+        var ok = q >= 3;
+        window.SRS.review(w, q);
         if (ok) {
           srsState.right++;
           if (window.DailyGoal) window.DailyGoal.record('review', 1);
@@ -1261,13 +1395,13 @@
         } else if (window.Settings) {
           window.Settings.addWrong(w, 'srs');
         }
-        b.classList.add(ok ? 'right' : 'wrong');
-        speak(w, { audioKey: item.has_audio ? ('w_' + w) : null });
+        if (window.UI) window.UI.answerFx(ok);
+        gradesBox.querySelectorAll('.srs-grade').forEach(function (x) { x.disabled = true; });
         setTimeout(function () {
           srsState.idx++;
           renderSrsStats();
           renderSrsCard();
-        }, 700);
+        }, 350);
       });
     });
   }
@@ -1672,13 +1806,23 @@
             if (x.dataset.answer === q.hanzi) x.classList.add('right');
           });
         }
+        box.querySelectorAll('.quiz-opt').forEach(function (x) { x.disabled = true; });
         speak(q.hanzi, { audioKey: q.has_audio ? ('w_' + q.hanzi) : null });
-        // 登记句柄：切走分区时能被取消，不往隐藏分区里渲染
-        if (quizAdvanceTimer) clearTimeout(quizAdvanceTimer);
-        quizAdvanceTimer = setTimeout(function () {
-          quizAdvanceTimer = 0;
-          quizState.idx++; renderQuizQuestion();
-        }, 1100);
+        if (window.UI) window.UI.answerFx(ok);
+        var advanceQuiz = function () { quizState.idx++; renderQuizQuestion(); };
+        if (ok) {
+          // 登记句柄：切走分区时能被取消，不往隐藏分区里渲染
+          if (quizAdvanceTimer) clearTimeout(quizAdvanceTimer);
+          quizAdvanceTimer = setTimeout(function () {
+            quizAdvanceTimer = 0;
+            advanceQuiz();
+          }, 600);
+        } else {
+          answerFeedback(box, false,
+            esc(T('fbAnswer')) + '：<strong>' + esc(q.hanzi) + '</strong> ' +
+            esc(q.pinyin || '') +
+            (meaningOf(q) ? ' · ' + esc(meaningOf(q)) : ''), advanceQuiz);
+        }
       });
     });
   }
@@ -1755,7 +1899,7 @@
               '<span class="lv-bar"><i style="width:' + pct + '%"></i></span>' +
               '<span class="lv-num">' + s.byLevel[k] + '/' + total + '</span></div>';
           }).join('')
-        : '<p class="empty">' + T('noDataYet') + '</p>';
+        : emptyIll('book', 'noDataYet');
     }
   }
 
@@ -2140,23 +2284,21 @@
     });
   }
 
+  /** C·空状态图文：emoji + 文案（替代纯文本 empty） */
+  function emptyIll(iconId, key, fb) {
+    return '<div class="empty-ill"><svg class="empty-icon" aria-hidden="true"><use href="#i-' +
+      iconId + '"/></svg><p>' + esc(T(key, fb)) + '</p></div>';
+  }
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, function (m) {
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m];
     });
   }
 
-  // 发音评测：暴露给回归测试与 Android 桥接使用
-  window.__openAssess = openAssess;
-  window.__closeAssess = closeAssess;
-  window.__renderAssess = function (result) {
-    if (!assessTarget) assessTarget = { text: '', pinyin: '', audioKey: null };
-    renderAssess(result);
-  };
+  // 情景对话朗读：暴露 speak（含本地 mp3 → 系统 TTS 兜底链路）
+  window.appSpeak = function (text, opts) { speak(text, opts || {}); };
 
   window.__onAndroidBack = function () {
-    var am = document.getElementById('assess-modal');
-    if (am && am.classList.contains('open')) { closeAssess(); return 'true'; }
     var vm = document.getElementById('vocab-modal');
     if (vm && vm.classList.contains('open')) { closeVocabCard(); return 'true'; }
     var modal = document.getElementById('stroke-modal');
@@ -2189,7 +2331,6 @@
     initSearch();
     initStrokeModal();
     initVocabModal();
-    initAssess();
     initPinyin();
     initCourses();
     initQuiz();
@@ -2211,4 +2352,4 @@
     // 语言切换按钮（只有中文 / 越南语两种）
     initLangToggle();
   });
-})();
+})(window);
